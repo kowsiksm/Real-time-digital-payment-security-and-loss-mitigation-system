@@ -1,10 +1,5 @@
+streamlit
 numpy
 pandas
 scikit-learn
 xgboost
-torch
-torch-geometric
-fastapi
-uvicorn
-pydantic
-joblib
