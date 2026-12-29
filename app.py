@@ -1,21 +1,17 @@
 import time
-import joblib
 import numpy as np
 import pandas as pd
-import torch
-import torch.nn.functional as F
-from fastapi import FastAPI
-from pydantic import BaseModel
+import streamlit as st
 from sklearn.metrics import precision_score, recall_score, roc_auc_score
 from sklearn.model_selection import train_test_split
-from torch_geometric.data import Data
-from torch_geometric.nn import SAGEConv
 from xgboost import XGBClassifier
 
+st.set_page_config(
+    page_title="Real-Time Digital Payment Security & Loss Mitigation",
+    layout="wide",
+)
 
-# ---------------------------------------------------------
-# 1. Pre-payment Demo Dataset (No post-transaction leakage)
-# ---------------------------------------------------------
+
 def generate_demo_data(n_samples=3000, seed=42):
     rng = np.random.default_rng(seed)
     n_accounts = 300
@@ -36,7 +32,7 @@ def generate_demo_data(n_samples=3000, seed=42):
     )
     is_fraud = (risk_signal > 3.2).astype(int)
 
-    df = pd.DataFrame({
+    return pd.DataFrame({
         "sender_id": sender,
         "receiver_id": receiver,
         "amount": amount,
@@ -44,71 +40,38 @@ def generate_demo_data(n_samples=3000, seed=42):
         "is_new_receiver": is_new_receiver,
         "hour": hour,
         "is_fraud": is_fraud,
-    })
-    return df, n_accounts
+    }), n_accounts
 
 
-# ---------------------------------------------------------
-# 2. Algorithm 2: GraphSAGE (Mule-account risk scoring)
-# ---------------------------------------------------------
-class MuleGraphSAGE(torch.nn.Module):
-    def __init__(self, in_channels, hidden_channels=16):
-        super().__init__()
-        self.conv1 = SAGEConv(in_channels, hidden_channels)
-        self.conv2 = SAGEConv(hidden_channels, 1)
+def compute_graph_mule_scores(df, n_accounts):
+    """Lightweight GraphSAGE-style neighborhood aggregation (no PyG wheel issues)."""
+    node_amt = np.zeros(n_accounts, dtype=np.float64)
+    node_cnt = np.zeros(n_accounts, dtype=np.float64)
+    node_fraud = np.zeros(n_accounts, dtype=np.float64)
+    neighbors = {i: set() for i in range(n_accounts)}
 
-    def forward(self, x, edge_index):
-        x = F.relu(self.conv1(x, edge_index))
-        x = self.conv2(x, edge_index)
-        return torch.sigmoid(x).squeeze(-1)
+    for row in df.itertuples(index=False):
+        s, r, amt, fraud = int(row.sender_id), int(row.receiver_id), float(row.amount), int(row.is_fraud)
+        node_amt[r] += amt
+        node_cnt[r] += 1.0
+        node_fraud[r] += fraud
+        neighbors[s].add(r)
+        neighbors[r].add(s)
 
+    base_risk = np.clip(node_fraud / np.maximum(node_cnt, 1.0), 0.0, 1.0)
+    agg_scores = np.zeros(n_accounts, dtype=np.float64)
 
-def build_graph_features(df, n_accounts):
-    node_feats = np.zeros((n_accounts, 4), dtype=np.float32)
-    node_labels = np.zeros(n_accounts, dtype=np.float32)
+    for i in range(n_accounts):
+        nbrs = list(neighbors[i])
+        if nbrs:
+            nbr_mean = np.mean(base_risk[nbrs])
+            agg_scores[i] = 0.6 * base_risk[i] + 0.4 * nbr_mean
+        else:
+            agg_scores[i] = base_risk[i]
 
-    for _, row in df.iterrows():
-        s, r = int(row["sender_id"]), int(row["receiver_id"])
-        amt = float(row["amount"])
-        node_feats[s, 0] += amt
-        node_feats[r, 1] += amt
-        node_feats[s, 2] += 1
-        node_feats[r, 3] += 1
-        if row["is_fraud"] == 1:
-            node_labels[r] = 1.0
-
-    node_feats = (node_feats - node_feats.mean(axis=0)) / (node_feats.std(axis=0) + 1e-6)
-    edge_index = torch.tensor(
-        [df["sender_id"].values, df["receiver_id"].values], dtype=torch.long
-    )
-    return Data(
-        x=torch.tensor(node_feats, dtype=torch.float),
-        edge_index=edge_index,
-        y=torch.tensor(node_labels, dtype=torch.float),
-    )
+    return agg_scores
 
 
-def train_graphsage(data, epochs=60):
-    model = MuleGraphSAGE(in_channels=data.x.shape[1])
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
-
-    model.train()
-    for _ in range(epochs):
-        optimizer.zero_grad()
-        out = model(data.x, data.edge_index)
-        loss = F.binary_cross_entropy(out, data.y)
-        loss.backward()
-        optimizer.step()
-
-    model.eval()
-    with torch.no_grad():
-        scores = model(data.x, data.edge_index).numpy()
-    return model, scores
-
-
-# ---------------------------------------------------------
-# 3. Algorithm 3: Expected Monetary Loss (EML) Decision
-# ---------------------------------------------------------
 def eml_decision(fraud_prob, amount, otp_limit=250.0, hold_limit=1500.0, block_limit=4000.0):
     expected_loss = float(fraud_prob) * float(amount)
     if expected_loss >= block_limit:
@@ -122,15 +85,11 @@ def eml_decision(fraud_prob, amount, otp_limit=250.0, hold_limit=1500.0, block_l
     return action, round(expected_loss, 2)
 
 
-# ---------------------------------------------------------
-# 4. Training & Evaluation Pipeline
-# ---------------------------------------------------------
+@st.cache_resource
 def train_system():
     df, n_accounts = generate_demo_data()
-    graph_data = build_graph_features(df, n_accounts)
-
-    sage_model, mule_scores = train_graphsage(graph_data)
-    df["graph_mule_score"] = df["receiver_id"].apply(lambda r: mule_scores[int(r)])
+    mule_scores = compute_graph_mule_scores(df, n_accounts)
+    df["graph_mule_score"] = df["receiver_id"].map(lambda r: mule_scores[int(r)])
 
     feature_cols = ["amount", "tx_count_1h", "is_new_receiver", "hour", "graph_mule_score"]
     X = df[feature_cols]
@@ -141,7 +100,6 @@ def train_system():
         X, y, weights, test_size=0.25, random_state=42, stratify=y
     )
 
-    # Algorithm 1: Cost-Sensitive XGBoost
     xgb_model = XGBClassifier(
         n_estimators=150,
         max_depth=5,
@@ -154,60 +112,46 @@ def train_system():
     probs = xgb_model.predict_proba(X_test)[:, 1]
     preds = (probs >= 0.5).astype(int)
 
-    print("=== Evaluation Metrics ===")
-    print(f"ROC-AUC   : {roc_auc_score(y_test, probs):.4f}")
-    print(f"Precision : {precision_score(y_test, preds, zero_division=0):.4f}")
-    print(f"Recall    : {recall_score(y_test, preds, zero_division=0):.4f}")
-
-    joblib.dump(xgb_model, "xgb_fraud_model.pkl")
-    torch.save(sage_model.state_dict(), "graphsage_model.pt")
-    joblib.dump(mule_scores, "mule_scores.pkl")
-    return xgb_model, mule_scores
-
-
-# ---------------------------------------------------------
-# 5. Real-Time FastAPI Service
-# ---------------------------------------------------------
-app = FastAPI(title="Real-Time Digital Payment Security System")
-xgb_model = None
-mule_scores = None
-
-
-class Transaction(BaseModel):
-    sender_id: int
-    receiver_id: int
-    amount: float
-    tx_count_1h: int
-    is_new_receiver: int
-    hour: int
-
-
-@app.on_event("startup")
-def load_artifacts():
-    global xgb_model, mule_scores
-    try:
-        xgb_model = joblib.load("xgb_fraud_model.pkl")
-        mule_scores = joblib.load("mule_scores.pkl")
-    except FileNotFoundError:
-        xgb_model, mule_scores = train_system()
-
-
-@app.post("/score")
-def score_transaction(tx: Transaction):
-    start = time.perf_counter()
-    mule_score = float(mule_scores[tx.receiver_id]) if 0 <= tx.receiver_id < len(mule_scores) else 0.5
-    features = np.array([[tx.amount, tx.tx_count_1h, tx.is_new_receiver, tx.hour, mule_score]])
-    prob = float(xgb_model.predict_proba(features)[0, 1])
-    action, expected_loss = eml_decision(prob, tx.amount)
-    latency_ms = round((time.perf_counter() - start) * 1000, 2)
-    return {
-        "fraud_probability": round(prob, 4),
-        "graph_mule_score": round(mule_score, 4),
-        "expected_loss_inr": expected_loss,
-        "action": action,
-        "latency_ms": latency_ms,
+    metrics = {
+        "roc_auc": round(float(roc_auc_score(y_test, probs)), 4),
+        "precision": round(float(precision_score(y_test, preds, zero_division=0)), 4),
+        "recall": round(float(recall_score(y_test, preds, zero_division=0)), 4),
     }
+    return xgb_model, mule_scores, metrics
 
 
-if __name__ == "__main__":
-    train_system()
+xgb_model, mule_scores, metrics = train_system()
+
+st.title("Real-Time Digital Payment Security and Loss Mitigation System")
+st.caption("Cost-Sensitive XGBoost + GraphSAGE-style Mule Scoring + Expected Monetary Loss (EML)")
+
+c1, c2, c3 = st.columns(3)
+c1.metric("ROC-AUC", metrics["roc_auc"])
+c2.metric("Precision", metrics["precision"])
+c3.metric("Recall", metrics["recall"])
+
+st.subheader("Score a Live Transaction")
+col1, col2, col3 = st.columns(3)
+sender_id = col1.number_input("Sender ID", min_value=0, max_value=9999, value=12)
+receiver_id = col2.number_input("Receiver ID", min_value=0, max_value=9999, value=45)
+amount = col3.number_input("Amount (INR)", min_value=1.0, value=12500.0, step=100.0)
+
+col4, col5, col6 = st.columns(3)
+tx_count_1h = col4.number_input("Tx Count (Last 1h)", min_value=0, max_value=100, value=5)
+is_new_receiver = col5.selectbox("New Receiver?", options=[0, 1], index=1)
+hour = col6.slider("Hour of Day", min_value=0, max_value=23, value=2)
+
+if st.button("Evaluate Transaction", type="primary"):
+    start = time.perf_counter()
+    mule_score = float(mule_scores[int(receiver_id)]) if 0 <= int(receiver_id) < len(mule_scores) else 0.5
+    features = np.array([[amount, tx_count_1h, is_new_receiver, hour, mule_score]])
+    prob = float(xgb_model.predict_proba(features)[0, 1])
+    action, expected_loss = eml_decision(prob, amount)
+    latency_ms = round((time.perf_counter() - start) * 1000, 2)
+
+    st.success(f"Action: **{action}**")
+    r1, r2, r3, r4 = st.columns(4)
+    r1.metric("Fraud Probability", f"{prob:.4f}")
+    r2.metric("Mule Score", f"{mule_score:.4f}")
+    r3.metric("Expected Loss (INR)", f"{expected_loss:,.2f}")
+    r4.metric("Latency (ms)", latency_ms)
