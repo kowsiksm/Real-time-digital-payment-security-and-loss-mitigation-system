@@ -139,7 +139,7 @@ def validate(df: pd.DataFrame) -> pd.DataFrame:
         raise ValueError("type must be one of " + ", ".join(TYPES))
     if d.nameDest.isna().any() or d.nameDest.astype(str).str.strip().eq("").any():
         raise ValueError("Receiver IDs must be present.")
-    d["nameDest"] = d["nameDest"].astype(str)
+    d["nameDest"] = d.nameDest.astype(str)
     if "oldbalanceOrg" in d:
         d["oldbalanceOrg"] = pd.to_numeric(d["oldbalanceOrg"], errors="coerce")
         if not np.isfinite(d["oldbalanceOrg"]).all() or (d["oldbalanceOrg"] < 0).any():
@@ -195,7 +195,6 @@ class ReceiverHistory:
                 vals = model(torch.tensor(feats, dtype=torch.float), edge_index).cpu().numpy()
             return {name: float(vals[i]) for i, name in enumerate(self.ids)}
 
-        # Deterministic neighbor-mean fallback
         scores = 1.0 / (1.0 + np.exp(-0.5 * feats[:, 0] - 0.3 * feats[:, 1]))
         return {name: float(scores[i]) for i, name in enumerate(self.ids)}
 
@@ -471,7 +470,7 @@ st.caption(
 )
 
 bundle, report, examples = load_assets()
-single, batch, results, guide = st.tabs(["Check a payment", "Analyse a CSV", "Test results", "How it works"])
+single, batch, results = st.tabs(["Check a payment", "Analyse a CSV", "Test results"])
 
 with single:
     st.subheader("Check before payment")
@@ -561,9 +560,3 @@ with results:
         pd.DataFrame({k: report[k]["classification"] for k in ["primary", "fixed_policy", "with_balance"]}).T,
         width="stretch",
     )
-
-with guide:
-    st.subheader("How it works")
-    st.write("1. Builds pre-payment features + strictly past 24h receiver history + GraphSAGE receiver score.")
-    st.write("2. Scores with Cost-Sensitive XGBoost (calibrated on validation data) and optional scam-message/link checks.")
-    st.write("3. Picks Allow, Verify, or Block by minimizing expected monetary loss and intervention cost.")
